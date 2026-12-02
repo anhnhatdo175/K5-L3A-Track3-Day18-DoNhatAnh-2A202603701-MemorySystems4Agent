@@ -175,6 +175,23 @@ def extract_profile_updates(message: str) -> dict[str, str]:
     return facts
 
 
+def extract_profile_updates_with_confidence(message: str) -> dict[str, tuple[str, float]]:
+    """Return (value, confidence) pairs for the confidence-threshold bonus."""
+    updates = extract_profile_updates(message)
+    low = (message or "").casefold()
+    results: dict[str, tuple[str, float]] = {}
+    for key, value in updates.items():
+        confidence = 0.85
+        if any(marker in low for marker in ("không còn", "chuyển sang", "đính chính", "cập nhật")):
+            confidence = 0.95
+        if key in {"interests", "favorite_drink", "favorite_food", "pet"}:
+            confidence = 0.80
+        if "thích" in low or "yêu thích" in low:
+            confidence = max(confidence, 0.90)
+        results[key] = (value, confidence)
+    return results
+
+
 def summarize_messages(messages: list[dict[str, str]], max_items: int = 6) -> str:
     extracts: list[str] = []
     for message in messages:
@@ -234,3 +251,56 @@ class CompactMemoryManager:
     def compaction_count(self, thread_id: str) -> int:
         state = self.state.get(thread_id)
         return int(state["compactions"]) if state else 0
+
+
+@dataclass
+class MemoryDecayManager:
+    """Optional deterministic profile decay for the bonus track."""
+
+    metadata_path: Path
+    decay_days: int = 180
+    min_access_count: int = 1
+
+    def __post_init__(self) -> None:
+        self.metadata_path = Path(self.metadata_path)
+
+    def touch(self, user_id: str, facts: dict[str, str]) -> None:
+        import json
+        import time
+
+        data = self._read()
+        now = time.time()
+        entry = data.setdefault(user_id, {})
+        for key in facts:
+            record = entry.setdefault(key, {"access_count": 0, "last_access": now})
+            record["access_count"] = int(record.get("access_count", 0)) + 1
+            record["last_access"] = now
+        self._write(data)
+
+    def expired_keys(self, user_id: str, now: float | None = None) -> set[str]:
+        import time
+
+        data = self._read()
+        entry = data.get(user_id, {})
+        current = time.time() if now is None else now
+        expired: set[str] = set()
+        for key, record in entry.items():
+            age_days = (current - float(record.get("last_access", current))) / 86400
+            access_count = int(record.get("access_count", 0))
+            if age_days >= self.decay_days and access_count < self.min_access_count:
+                expired.add(key)
+        return expired
+
+    def _read(self) -> dict[str, dict[str, dict[str, float]]]:
+        import json
+        if not self.metadata_path.exists():
+            return {}
+        try:
+            return json.loads(self.metadata_path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            return {}
+
+    def _write(self, data: dict[str, dict[str, dict[str, float]]]) -> None:
+        import json
+        self.metadata_path.parent.mkdir(parents=True, exist_ok=True)
+        self.metadata_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")

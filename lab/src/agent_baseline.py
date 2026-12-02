@@ -5,7 +5,7 @@ from typing import Any
 
 from config import LabConfig, load_config
 from memory_store import estimate_tokens
-from model_provider import build_chat_model
+from model_provider import build_chat_model, message_text
 
 
 @dataclass
@@ -29,14 +29,13 @@ class BaselineAgent:
         self.force_offline = force_offline
         self.sessions: dict[str, SessionState] = {}
 
-        # (Tuỳ chọn, bonus) bật live mode khi config cho phép, ví dụ:
-        # if not force_offline and self.config.live_mode:
-        #     self.langchain_agent = self._maybe_build_langchain_agent()
-        self.langchain_agent = None
+        self.langchain_agent = self._maybe_build_langchain_agent() if (
+            not force_offline and self.config.live_mode
+        ) else None
 
     def reply(self, user_id: str, thread_id: str, message: str) -> dict[str, Any]:
         if self.langchain_agent is not None:
-            return self._reply_offline(thread_id, message)
+            return self._reply_live(thread_id, message)
         return self._reply_offline(thread_id, message)
 
     def token_usage(self, thread_id: str) -> int:
@@ -104,4 +103,20 @@ class BaselineAgent:
         Use `build_chat_model(self.config.model)` so the baseline can run with any supported provider.
         """
 
-        raise NotImplementedError
+        return build_chat_model(self.config.model)
+
+    def _reply_live(self, thread_id: str, message: str) -> dict[str, Any]:
+        state = self.sessions.setdefault(thread_id, SessionState())
+        history = "\n".join(
+            f"{item['role']}: {item['content']}" for item in state.messages
+        )
+        prompt = f"Lịch sử thread:\n{history}\nNgười dùng: {message}" if history else message
+        prompt = "Chỉ sử dụng lịch sử trong thread hiện tại.\n" + prompt
+        result = self.langchain_agent.invoke(prompt)
+        response = message_text(result)
+        state.messages.append({"role": "user", "content": message})
+        state.messages.append({"role": "assistant", "content": response})
+        state.token_usage += estimate_tokens(message) + estimate_tokens(response)
+        prompt_tokens = estimate_tokens(prompt)
+        state.prompt_tokens_processed += prompt_tokens
+        return {"response": response, "prompt_tokens": prompt_tokens, "mode": "live"}
