@@ -35,26 +35,15 @@ class BaselineAgent:
         self.langchain_agent = None
 
     def reply(self, user_id: str, thread_id: str, message: str) -> dict[str, Any]:
-        """TODO CP2: return the agent response and token accounting.
-
-        Pseudocode:
-        - If a live agent exists, call the live path.
-        - Otherwise use a deterministic offline path.
-
-        Return contract (dùng chung cho benchmark và chấm tự động):
-        - trả về `dict` có ít nhất key `"response"` (str): câu trả lời của agent
-        - có thể thêm key khác, ví dụ `"prompt_tokens"`, `"mode"`
-        """
-
-        raise NotImplementedError
+        if self.langchain_agent is not None:
+            return self._reply_offline(thread_id, message)
+        return self._reply_offline(thread_id, message)
 
     def token_usage(self, thread_id: str) -> int:
-        # TODO CP2: return cumulative agent token count for one thread.
-        raise NotImplementedError
+        return self.sessions[thread_id].token_usage if thread_id in self.sessions else 0
 
     def prompt_token_usage(self, thread_id: str) -> int:
-        # TODO CP2: estimate how much prompt context this baseline kept processing.
-        raise NotImplementedError
+        return self.sessions[thread_id].prompt_tokens_processed if thread_id in self.sessions else 0
 
     def compaction_count(self, thread_id: str) -> int:
         # Baseline has no compact memory.
@@ -65,16 +54,47 @@ class BaselineAgent:
         return 0
 
     def _reply_offline(self, thread_id: str, message: str) -> dict[str, Any]:
-        """TODO CP2: implement a simple offline behavior.
+        from memory_store import extract_profile_updates
 
-        Suggested behavior:
-        - Store the new user message in the session
-        - Generate a short deterministic reply
-        - Update token counts
-        - Never remember facts across different thread ids
-        """
+        state = self.sessions.setdefault(thread_id, SessionState())
+        state.messages.append({"role": "user", "content": message})
 
-        raise NotImplementedError
+        low = message.casefold()
+        is_question = "?" in message or any(word in low for word in ("tên", "ở đâu", "làm nghề", "đồ uống", "món ăn", "nuôi"))
+        facts: dict[str, str] = {}
+        if is_question:
+            for prior in state.messages:
+                if prior["role"] == "user":
+                    facts.update(extract_profile_updates(prior["content"]))
+
+        parts: list[str] = []
+        if "tên" in low and facts.get("name"):
+            parts.append(f"Tên mình là {facts['name']}.")
+        if ("ở đâu" in low or "đang ở" in low or "nơi ở" in low) and facts.get("location"):
+            parts.append(f"Mình đang ở {facts['location']}.")
+        if "làm nghề" in low or "nghề nghiệp" in low:
+            if facts.get("profession"):
+                parts.append(f"Mình làm {facts['profession']}.")
+        if "đồ uống" in low and facts.get("favorite_drink"):
+            parts.append(f"Đồ uống yêu thích là {facts['favorite_drink']}.")
+        if "món ăn" in low and facts.get("favorite_food"):
+            parts.append(f"Món ăn yêu thích là {facts['favorite_food']}.")
+        if "nuôi" in low or "con gì" in low:
+            if facts.get("pet"):
+                parts.append(f"Mình nuôi {facts['pet']}.")
+        if "style" in low or "trả lời" in low:
+            if facts.get("response_style"):
+                parts.append(f"Mình thích trả lời {facts['response_style']}.")
+        if "python" in low or "ai" in low or "quan tâm" in low:
+            if facts.get("interests"):
+                parts.append(f"Mình quan tâm {facts['interests']}.")
+
+        response = " ".join(parts) if parts else ("Mình chưa lưu thông tin đó trong phiên hiện tại." if is_question else "Đã ghi nhận.")
+        state.messages.append({"role": "assistant", "content": response})
+        state.token_usage += estimate_tokens(message) + estimate_tokens(response)
+        prompt_tokens = sum(estimate_tokens(str(item["content"])) for item in state.messages)
+        state.prompt_tokens_processed += prompt_tokens
+        return {"response": response, "prompt_tokens": prompt_tokens, "mode": "offline"}
 
     def _maybe_build_langchain_agent(self):
         """TUỲ CHỌN (bonus live mode) — bỏ qua được nếu chỉ làm offline.

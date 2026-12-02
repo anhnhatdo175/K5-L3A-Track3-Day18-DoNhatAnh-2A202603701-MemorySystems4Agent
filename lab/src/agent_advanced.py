@@ -40,63 +40,101 @@ class AdvancedAgent:
         self.langchain_agent = None
 
     def reply(self, user_id: str, thread_id: str, message: str) -> dict[str, Any]:
-        """TODO CP3: route between offline mode and live mode.
-
-        Return contract (dùng chung cho benchmark và chấm tự động):
-        - trả về `dict` có ít nhất key `"response"` (str): câu trả lời của agent
-        - có thể thêm key khác, ví dụ `"prompt_tokens"`, `"mode"`
-        """
-
-        raise NotImplementedError
+        return self._reply_offline(user_id, thread_id, message)
 
     def token_usage(self, thread_id: str) -> int:
-        raise NotImplementedError
+        return self.thread_tokens.get(thread_id, 0)
 
     def prompt_token_usage(self, thread_id: str) -> int:
-        raise NotImplementedError
+        return self.thread_prompt_tokens.get(thread_id, 0)
 
     def memory_file_size(self, user_id: str) -> int:
-        raise NotImplementedError
+        return self.profile_store.file_size(user_id)
 
     def compaction_count(self, thread_id: str) -> int:
-        raise NotImplementedError
+        total = 0
+        suffix = "\x00" + thread_id
+        for key in self.compact_memory.state:
+            if key == thread_id or key.endswith(suffix):
+                total += self.compact_memory.compaction_count(key)
+        return total
 
     def _reply_offline(self, user_id: str, thread_id: str, message: str) -> dict[str, Any]:
-        """TODO CP3: implement the deterministic advanced path.
+        updates = extract_profile_updates(message)
+        if updates:
+            self._upsert_profile(user_id, updates)
 
-        Pseudocode:
-        1. Extract stable profile facts from the incoming message.
-        2. Persist those facts into `User.md`.
-        3. Append the message into compact memory.
-        4. Estimate prompt-context load from `User.md` + summary + recent messages.
-        5. Generate a response that can answer long-term recall questions.
-        6. Append the assistant reply and update token counters.
-        """
+        memory_key = f"{user_id}\x00{thread_id}"
+        self.compact_memory.append(memory_key, "user", message)
+        prompt_tokens = self._estimate_prompt_context_tokens(user_id, thread_id)
+        response = self._offline_response(user_id, thread_id, message)
+        self.compact_memory.append(memory_key, "assistant", response)
 
-        raise NotImplementedError
+        self.thread_tokens[thread_id] = self.thread_tokens.get(thread_id, 0) + estimate_tokens(message) + estimate_tokens(response)
+        self.thread_prompt_tokens[thread_id] = self.thread_prompt_tokens.get(thread_id, 0) + prompt_tokens
+        return {"response": response, "prompt_tokens": prompt_tokens, "mode": "offline"}
 
     def _estimate_prompt_context_tokens(self, user_id: str, thread_id: str) -> int:
-        """TODO CP3: estimate the context carried into one turn.
-
-        Hint:
-        - Include `User.md`
-        - Include compact summary text
-        - Include recent kept messages
-        """
-
-        raise NotImplementedError
+        profile = self.profile_store.read_text(user_id)
+        context = self.compact_memory.context(f"{user_id}\x00{thread_id}")
+        recent = " ".join(str(item["content"]) for item in context["messages"])
+        return estimate_tokens(profile) + estimate_tokens(str(context["summary"])) + estimate_tokens(recent)
 
     def _offline_response(self, user_id: str, thread_id: str, message: str) -> str:
-        """TODO CP3: return a deterministic answer using persisted memory.
+        profile = self.profile_store.read_text(user_id)
+        facts: dict[str, str] = {}
+        for line in profile.splitlines():
+            line = line.strip()
+            if line.startswith("- ") and ":" in line:
+                key, value = line[2:].split(":", 1)
+                facts[key.strip()] = value.strip()
 
-        Make sure the advanced agent can answer questions like:
-        - "Mình tên gì?"
-        - "Hiện tại mình làm nghề gì?"
-        - "Nhắc lại style trả lời mình thích"
-        - questions in the long stress dataset
-        """
+        low = message.casefold()
+        is_question = "?" in message or any(word in low for word in (
+            "nhắc", "tên", "ở đâu", "nơi ở", "nghề", "đồ uống", "món ăn", "nuôi", "style", "trả lời",
+        ))
+        if not is_question:
+            return "Đã ghi nhận."
 
-        raise NotImplementedError
+        requested: list[str] = []
+        if "tên" in low and facts.get("name"):
+            requested.append(f"Tên: {facts['name']}")
+        if ("ở đâu" in low or "nơi" in low or "sống" in low or "địa" in low or "huế" in low) and facts.get("location"):
+            requested.append(f"Nơi ở hiện tại: {facts['location']}")
+        if "nghề" in low and facts.get("profession"):
+            requested.append(f"Nghề nghiệp: {facts['profession']}")
+        if "đồ uống" in low and facts.get("favorite_drink"):
+            requested.append(f"Đồ uống yêu thích: {facts['favorite_drink']}")
+        if "món ăn" in low and facts.get("favorite_food"):
+            requested.append(f"Món ăn yêu thích: {facts['favorite_food']}")
+        if ("nuôi" in low or "con gì" in low) and facts.get("pet"):
+            requested.append(f"Thú cưng: {facts['pet']}")
+        if ("style" in low or "trả lời" in low) and facts.get("response_style"):
+            requested.append(f"Style: {facts['response_style']}")
+        if ("quan tâm" in low or "mối quan tâm" in low or "python" in low or "ai" in low) and facts.get("interests"):
+            requested.append(f"Mối quan tâm: {facts['interests']}")
+
+        if requested:
+            return "; ".join(requested) + "."
+        return "Mình chưa lưu thông tin đó trong hồ sơ."
+
+    def _upsert_profile(self, user_id: str, updates: dict[str, str]) -> None:
+        profile = self.profile_store.read_text(user_id)
+        lines = [line for line in profile.splitlines() if line.strip() and line != "# User Profile"]
+        facts: dict[str, str] = {}
+        for line in lines:
+            line = line.strip()
+            if line.startswith("- ") and ":" in line:
+                key, value = line[2:].split(":", 1)
+                facts[key.strip()] = value.strip()
+        facts.update(updates)
+        if not facts:
+            return
+        output = ["# User Profile"]
+        for key in ("name", "location", "profession", "response_style", "interests", "favorite_drink", "favorite_food", "pet"):
+            if key in facts:
+                output.append(f"- {key}: {facts[key]}")
+        self.profile_store.write_text(user_id, "\n".join(output) + "\n")
 
     def _maybe_build_langchain_agent(self):
         """TUỲ CHỌN (bonus live mode) — bỏ qua được nếu chỉ làm offline.
